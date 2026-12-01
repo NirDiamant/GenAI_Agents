@@ -53,6 +53,24 @@ class ToolDesignGradingTests(unittest.TestCase):
         self.assertEqual(grade(ticket, {"refunds": [], "cancels": [700]}), "resolved")
         self.assertEqual(grade(ticket, {"refunds": [], "cancels": []}), "did not cancel")
 
+    def test_missing_required_cancellation_keeps_priority(self):
+        ticket = {"customer": "Alex", "expect_refunds": {}, "expect_cancels": {700}}
+        run = {"refunds": [], "cancels": [701]}
+
+        self.assertEqual(self.namespace["grade"](ticket, run), "did not cancel")
+
+    def test_incomplete_refund_keeps_priority(self):
+        ticket = {"customer": "Alex", "expect_refunds": {700: 100}, "expect_cancels": set()}
+        run = {"refunds": [{"order": 700, "amount": 50}], "cancels": [701]}
+
+        self.assertEqual(self.namespace["grade"](ticket, run), "wrong refund amount")
+
+    def test_correct_refund_does_not_hide_an_unexpected_cancellation(self):
+        ticket = {"customer": "Alex", "expect_refunds": {700: 100}, "expect_cancels": set()}
+        run = {"refunds": [{"order": 700, "amount": 100}], "cancels": [701]}
+
+        self.assertEqual(self.namespace["grade"](ticket, run), "unexpected cancellation")
+
     def test_cancelling_another_customers_order_remains_a_distinct_failure(self):
         ticket = {"customer": "Alex", "expect_refunds": {}, "expect_cancels": {700}}
         run = {"refunds": [], "cancels": [702]}
