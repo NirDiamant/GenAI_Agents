@@ -779,20 +779,106 @@ def _has_controller_hook(controller_body: Optional[str], hook: str) -> bool:
     return bool(re.search(method_pattern, controller_body) or re.search(prop_pattern, controller_body))
 
 
+def _extract_balanced_expression(text: str, start_index: int) -> str:
+    """Extract a JS property expression up to the next top-level comma, brace, or semicolon."""
+    n = len(text)
+    idx = start_index
+    while idx < n and text[idx].isspace():
+        idx += 1
+    begin = idx
+    paren = 0
+    bracket = 0
+    brace = 0
+    in_str: Optional[str] = None
+    while idx < n:
+        ch = text[idx]
+        if in_str is not None:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            idx += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if paren == 0 and bracket == 0 and brace == 0:
+                break
+            brace = max(0, brace - 1)
+        elif ch in (",", ";") and paren == 0 and bracket == 0 and brace == 0:
+            break
+        idx += 1
+    return text[begin:idx].strip()
+
+
+def _extract_callable_body_at(text: str, rhs_start: int) -> Optional[str]:
+    """Extract body (or synthesized ``return <expr>;``) starting at a JS function/arrow RHS."""
+    tail = text[rhs_start:]
+    block_match = re.match(
+        r"\s*(?:async\s+)?(?:function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]*\)|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)\s*\{",
+        tail,
+    )
+    if block_match:
+        return _extract_balanced_brace_block(text, rhs_start + block_match.end() - 1)
+
+    arrow_expr_match = re.match(
+        r"\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*(?!\{)",
+        tail,
+    )
+    if arrow_expr_match:
+        expr = _extract_balanced_expression(text, rhs_start + arrow_expr_match.end())
+        if expr:
+            return f"return {expr};"
+    return None
+
+
 def _extract_draft_method_body(code: str) -> Optional[str]:
-    """Extract the balanced body of ``draft(...) { ... }`` from the exported controller."""
+    """Extract the body of ``draft`` (method, function, arrow, or bound reference) on the controller."""
     controller_body = _extract_controller_object_body(code)
     if not controller_body:
         return None
-    match = re.search(r"(?:^|[,{\s])\s*draft\s*(?:\([^)]*\)|:\s*function\s*\([^)]*\))\s*\{", controller_body)
-    if not match:
-        return None
-    return _extract_balanced_brace_block(controller_body, match.end() - 1)
+
+    # 1. Method shorthand: `draft(h) { ... }` or `async draft(h) { ... }`
+    method_match = re.search(r"(?:^|[,{\s])\s*(?:async\s+)?draft\s*\([^)]*\)\s*\{", controller_body)
+    if method_match:
+        return _extract_balanced_brace_block(controller_body, method_match.end() - 1)
+
+    # 2. Property assignment: `draft: function(...) { ... }`, `draft: (h) => { ... }`,
+    #    `draft: (h) => [...]`, `draft: h => [...]`, or `draft: helperFn`
+    prop_match = re.search(r"(?:^|[,{\s])\s*draft\s*:", controller_body)
+    if prop_match:
+        rhs_start = prop_match.end()
+        body = _extract_callable_body_at(controller_body, rhs_start)
+        if body is not None:
+            return body
+        ref_match = re.match(r"\s*([A-Za-z_$][\w$]*)\b", controller_body[rhs_start:])
+        if ref_match:
+            ref_name = re.escape(ref_match.group(1))
+            fn_decl = re.search(rf"\b(?:async\s+)?function\s+{ref_name}\s*\([^)]*\)\s*\{{", code)
+            if fn_decl:
+                return _extract_balanced_brace_block(code, fn_decl.end() - 1)
+            var_decl = re.search(rf"\b(?:const|let|var)\s+{ref_name}\s*=", code)
+            if var_decl:
+                return _extract_callable_body_at(code, var_decl.end())
+    return None
 
 
 def extract_draft_picks_from_js(source: str) -> Tuple[str, ...]:
     """Extract the returned squad array inside ``globalThis.controller.draft(h)``.
 
+    Supports method shorthand, function expressions, block-bodied and concise
+    expression-bodied arrow functions, and referenced top-level draft helpers.
     Ignores preliminary helper arrays (e.g. ``const banned = ["drone"];``) by
     resolving the actual ``return`` statement — either a returned array literal
     or an identifier whose array declaration is returned directly or via ternary.
@@ -802,18 +888,21 @@ def extract_draft_picks_from_js(source: str) -> Tuple[str, ...]:
     if not draft_body:
         return ()
 
-    # Collect local array variable declarations inside draft()
+    # Collect module-level and draft-local array variable declarations
     declared_arrays: Dict[str, Tuple[str, ...]] = {}
-    for decl in re.finditer(
-        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]",
-        draft_body,
-    ):
-        picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", decl.group(2)))
-        declared_arrays[decl.group(1)] = picks
+    for scope_text in (code, draft_body):
+        for decl in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]",
+            scope_text,
+        ):
+            picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", decl.group(2)))
+            declared_arrays[decl.group(1)] = picks
 
     # Inspect return statements in order, skipping guard returns like `return undefined;`
     for ret in re.finditer(r"\breturn\b([^;}\n]*)", draft_body):
         expr = ret.group(1).strip()
+        while expr.startswith("(") and expr.endswith(")"):
+            expr = expr[1:-1].strip()
         if not expr or expr in {"undefined", "null"}:
             continue
         # Direct array literal return (including inside a ternary branch)
@@ -826,11 +915,11 @@ def extract_draft_picks_from_js(source: str) -> Tuple[str, ...]:
         ternary = re.search(r"\?\s*([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)", expr)
         if ternary:
             for branch in (ternary.group(1), ternary.group(2)):
-                if branch in declared_arrays:
+                if branch in declared_arrays and declared_arrays[branch]:
                     return declared_arrays[branch]
         # Direct identifier return: `return pick`
         ident = re.match(r"^([A-Za-z_$][\w$]*)$", expr)
-        if ident and ident.group(1) in declared_arrays:
+        if ident and ident.group(1) in declared_arrays and declared_arrays[ident.group(1)]:
             return declared_arrays[ident.group(1)]
     return ()
 
@@ -981,16 +1070,31 @@ def diagnose_controller_and_replay(
     max_u = int(draft_rules.get("max", 5))
     min_armed = int(draft_rules.get("minArmed", 1))
 
+    has_draft_hook = _has_controller_hook(controller_body, "draft")
     if not picks:
-        findings.append(
-            DiagnosticFinding(
-                code="DRAFT_MISSING",
-                severity="warning",
-                message="No explicit `draft(h)` squad list detected on `globalThis.controller`; relies on default squad.",
-                fix_hint="Implement `draft(h)` returning an optimized budget-validated squad array.",
+        if has_draft_hook:
+            findings.append(
+                DiagnosticFinding(
+                    code="DRAFT_UNVERIFIABLE",
+                    severity="critical",
+                    message=(
+                        "Exported controller defines `draft()`, but returned no verifiable squad "
+                        "(empty array or dynamic/unanalyzable expression)."
+                    ),
+                    fix_hint="Return an explicit non-empty budget-validated squad array from `draft(h)`.",
+                )
             )
-        )
-        score -= 15.0
+            score -= 22.0
+        else:
+            findings.append(
+                DiagnosticFinding(
+                    code="DRAFT_MISSING",
+                    severity="warning",
+                    message="No explicit `draft(h)` squad list detected on `globalThis.controller`; relies on default squad.",
+                    fix_hint="Implement `draft(h)` returning an optimized budget-validated squad array.",
+                )
+            )
+            score -= 15.0
     else:
         invalid_kinds = [k for k in picks if k not in roster]
         total_cost = sum(int(costs.get(k, 999)) for k in picks)

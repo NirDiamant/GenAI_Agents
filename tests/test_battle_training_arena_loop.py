@@ -314,6 +314,60 @@ class DiagnosticsAndOptimizationLoopTests(unittest.TestCase):
             ("mbt", "mbt", "mbt"),
         )
 
+    def test_arrow_and_referenced_illegal_drafts_fail_the_gate(self):
+        base_methods = """
+          hello(h) { this.rules = h.rules; const s = h.rules.terrainSpeed[0]; return s; },
+          tick(obs) {
+            const o = obs.objectives.map(x => x.weight);
+            const a = obs.enemies.filter(e => e.air && this.rules.units.mbt.weapons[0].antiAir);
+            return [{ id: 1, throttle: 1, o, a }];
+          }
+        """
+        illegal_variants = [
+            f'globalThis.controller = {{ draft: (h) => ["drone", "drone", "drone"], {base_methods} }};',
+            f'globalThis.controller = {{ draft: h => {{ return ["drone", "drone", "drone"]; }}, {base_methods} }};',
+            (
+                'const badDraft = (h) => (["drone", "drone", "drone"]);\n'
+                f'globalThis.controller = {{ draft: badDraft, {base_methods} }};'
+            ),
+        ]
+        for js in illegal_variants:
+            with self.subTest(js=js[:70]):
+                self.assertEqual(
+                    arena.extract_draft_picks_from_js(js),
+                    ("drone", "drone", "drone"),
+                )
+                telemetry = arena.simulate_replay_telemetry(js, arena.SAMPLE_ARMOR_S3_RULES)
+                report = arena.diagnose_controller_and_replay(
+                    js, arena.SAMPLE_ARMOR_S3_RULES, telemetry
+                )
+                codes = {f.code for f in report.findings}
+                self.assertIn("DRAFT_ILLEGAL", codes)
+                self.assertNotIn("DRAFT_MISSING", codes)
+                self.assertFalse(report.passed)
+
+        empty_draft_js = f'globalThis.controller = {{ draft: (h) => [], {base_methods} }};'
+        empty_tel = arena.simulate_replay_telemetry(empty_draft_js, arena.SAMPLE_ARMOR_S3_RULES)
+        empty_rep = arena.diagnose_controller_and_replay(
+            empty_draft_js, arena.SAMPLE_ARMOR_S3_RULES, empty_tel
+        )
+        self.assertIn("DRAFT_UNVERIFIABLE", {f.code for f in empty_rep.findings})
+        self.assertFalse(empty_rep.passed)
+
+        legal_arrow_js = (
+            f'globalThis.controller = {{ draft: (h) => ["scout", "scout", "mbt", "mbt"], {base_methods} }};'
+        )
+        self.assertEqual(
+            arena.extract_draft_picks_from_js(legal_arrow_js),
+            ("scout", "scout", "mbt", "mbt"),
+        )
+        legal_tel = arena.simulate_replay_telemetry(legal_arrow_js, arena.SAMPLE_ARMOR_S3_RULES)
+        legal_rep = arena.diagnose_controller_and_replay(
+            legal_arrow_js, arena.SAMPLE_ARMOR_S3_RULES, legal_tel
+        )
+        self.assertTrue(legal_rep.passed)
+        self.assertEqual(legal_rep.readiness_score, 100.0)
+
     def test_tie_score_does_not_replace_retained_best_controller(self):
         first_candidate = (
             "// MARKER_FIRST_BEST\n"
