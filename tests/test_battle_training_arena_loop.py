@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import types
 import unittest
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "all_agents_tutorials" / "scripts"
@@ -67,6 +71,19 @@ class MCPProtocolParsingTests(unittest.TestCase):
         parsed = arena.parse_sse_json_rpc(raw)
         self.assertEqual(parsed["result"]["serverInfo"]["name"], "battle.training")
 
+    def test_parses_multiline_sse_event_block(self):
+        raw = (
+            ": keepalive comment\n"
+            "event: message\n"
+            'data: {"jsonrpc": "2.0",\n'
+            'data:  "id": 7,\n'
+            'data:  "result": {"tools": [{"name": "get_rules"}]}}\n'
+            "\n"
+        )
+        parsed = arena.parse_sse_json_rpc(raw)
+        self.assertEqual(parsed["id"], 7)
+        self.assertEqual(parsed["result"]["tools"][0]["name"], "get_rules")
+
     def test_parses_plain_json_response(self):
         raw = '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_rules"}]}}'
         parsed = arena.parse_sse_json_rpc(raw)
@@ -83,19 +100,25 @@ class MCPProtocolParsingTests(unittest.TestCase):
                 with self.assertRaises(arena.MCPProtocolError):
                     arena.parse_sse_json_rpc(body)
 
-    def test_mcp_client_propagates_session_header_and_decodes_rules(self):
+    def test_mcp_client_sends_initialized_notification_and_decodes_rules(self):
         seen_headers = []
+        seen_methods = []
+        seen_bodies = []
 
         def fake_transport(request, timeout):
             seen_headers.append(dict(request.header_items()))
             body = json.loads(request.data.decode("utf-8"))
+            seen_bodies.append(body)
             method = body["method"]
+            seen_methods.append(method)
             if method == "initialize":
                 return (
                     200,
                     {"mcp-session-id": "sess-42"},
                     'event: message\ndata: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"battle.training","version":"0.1.0"}}}\n',
                 )
+            if method == "notifications/initialized":
+                return 202, {}, ""
             if method == "tools/list":
                 return (
                     200,
@@ -119,9 +142,15 @@ class MCPProtocolParsingTests(unittest.TestCase):
 
         self.assertEqual(init["serverInfo"]["name"], "battle.training")
         self.assertEqual(client.session_id, "sess-42")
+        self.assertEqual(
+            seen_methods,
+            ["initialize", "notifications/initialized", "tools/list", "tools/call"],
+        )
+        self.assertNotIn("id", seen_bodies[1])
+        self.assertEqual(seen_headers[1].get("Mcp-session-id"), "sess-42")
+        self.assertEqual(seen_headers[2].get("Mcp-session-id"), "sess-42")
         self.assertEqual([t["name"] for t in tools], ["get_rules", "get_starter"])
         self.assertEqual(rules["version"], "s3.0.1")
-        self.assertEqual(seen_headers[1].get("Mcp-session-id"), "sess-42")
 
 
 class DraftOptimizerTests(unittest.TestCase):
@@ -214,6 +243,219 @@ class DiagnosticsAndOptimizationLoopTests(unittest.TestCase):
         self.assertIn("CTRL_MISSING_HELLO", codes)
         self.assertIn("CTRL_MISSING_TICK", codes)
         self.assertFalse(report.passed)
+
+    def test_string_literal_decoys_and_unrelated_top_level_hooks_fail_gate(self):
+        decoy_js = """
+        const fake = "globalThis.controller rules.terrainSpeed objectives weight air antiAir throttle: 1";
+        function draft() { return ["scout", "scout", "mbt", "mbt"]; }
+        function hello() {}
+        function tick() { return [{ throttle: 1 }]; }
+        """
+        telemetry = arena.simulate_replay_telemetry(decoy_js, arena.SAMPLE_ARMOR_S3_RULES)
+        report = arena.diagnose_controller_and_replay(
+            decoy_js, arena.SAMPLE_ARMOR_S3_RULES, telemetry
+        )
+        codes = {f.code for f in report.findings}
+        self.assertTrue(telemetry.is_heuristic_estimate)
+        self.assertFalse(report.passed)
+        self.assertFalse(report.uses_dynamic_terrain_speed)
+        self.assertFalse(report.has_objective_scoring)
+        self.assertFalse(report.has_anti_air_priority)
+        self.assertIn("CTRL_EXPORT", codes)
+        self.assertIn("CTRL_MISSING_HELLO", codes)
+        self.assertIn("CTRL_MISSING_TICK", codes)
+        self.assertIn("TERRAIN_HARDCODED", codes)
+
+    def test_exported_empty_controller_fails_despite_top_level_hello_and_tick(self):
+        broken_export = """
+        function hello(h) { return h.rules.terrainSpeed; }
+        function tick(obs) { return obs.objectives.map(o => o.weight); }
+        globalThis.controller = {};
+        """
+        telemetry = arena.simulate_replay_telemetry(broken_export, arena.SAMPLE_ARMOR_S3_RULES)
+        report = arena.diagnose_controller_and_replay(
+            broken_export, arena.SAMPLE_ARMOR_S3_RULES, telemetry
+        )
+        codes = {f.code for f in report.findings}
+        self.assertFalse(report.passed)
+        self.assertIn("CTRL_MISSING_HELLO", codes)
+        self.assertIn("CTRL_MISSING_TICK", codes)
+
+    def test_extract_draft_ignores_preliminary_helper_arrays(self):
+        helper_then_var_js = """
+        globalThis.controller = {
+          draft(h) {
+            const banned = ["drone"];
+            const pick = ["scout", "scout", "apc", "apc", "scout"];
+            if (!h.draft) return undefined;
+            return banned.length > 0 ? pick : undefined;
+          },
+          hello(h) {},
+          tick(obs) { return []; }
+        };
+        """
+        self.assertEqual(
+            arena.extract_draft_picks_from_js(helper_then_var_js),
+            ("scout", "scout", "apc", "apc", "scout"),
+        )
+
+        helper_then_literal_js = """
+        globalThis.controller = {
+          draft(h) {
+            const ignored = ["invalid_unit", "drone"];
+            return ["mbt", "mbt", "mbt"];
+          },
+          hello(h) {},
+          tick(obs) { return []; }
+        };
+        """
+        self.assertEqual(
+            arena.extract_draft_picks_from_js(helper_then_literal_js),
+            ("mbt", "mbt", "mbt"),
+        )
+
+    def test_tie_score_does_not_replace_retained_best_controller(self):
+        first_candidate = (
+            "// MARKER_FIRST_BEST\n"
+            + arena.render_patched_controller_js(
+                ("scout", "scout", "mbt", "mbt"),
+                "s3.0.1",
+                include_terrain_speed=True,
+                include_objectives=False,
+                include_anti_air=False,
+            )
+        )
+        tied_candidate = (
+            "// MARKER_SECOND_TIED\n"
+            + arena.render_patched_controller_js(
+                ("scout", "scout", "mbt", "mbt"),
+                "s3.0.1",
+                include_terrain_speed=True,
+                include_objectives=False,
+                include_anti_air=False,
+            )
+        )
+        calls = {"n": 0}
+
+        def tie_strategist(_state):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return first_candidate, ["first 80.0 candidate"]
+            return tied_candidate, ["tied 80.0 candidate"]
+
+        result = arena.run_optimization_loop(
+            {
+                "theater": "armor",
+                "profile": "combined_arms",
+                "offline": True,
+                "max_iterations": 2,
+                "target_score": 95.0,
+            },
+            strategist=tie_strategist,
+        )
+        self.assertEqual(result["best_score"], 80.0)
+        self.assertIn("MARKER_FIRST_BEST", result["best_js"])
+        self.assertNotIn("MARKER_SECOND_TIED", result["best_js"])
+
+    def test_offline_strategist_never_invokes_openai_even_when_key_is_set(self):
+        sentinel_mod = types.ModuleType("langchain_openai")
+
+        class _ForbiddenChatOpenAI:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("ChatOpenAI must never be instantiated when offline=True")
+
+        sentinel_mod.ChatOpenAI = _ForbiddenChatOpenAI
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "sk-test-offline-guard"}):
+            with mock.patch.dict(sys.modules, {"langchain_openai": sentinel_mod}):
+                result = arena.run_optimization_loop(
+                    {
+                        "theater": "armor",
+                        "profile": "urban_assault",
+                        "offline": True,
+                        "max_iterations": 3,
+                        "target_score": 90.0,
+                    },
+                    strategist=arena.make_openai_strategist("gpt-4.1-mini"),
+                )
+        self.assertEqual(result["status"], "converged")
+        self.assertEqual(result["best_score"], 100.0)
+
+    def test_generated_controller_guards_unarmed_units_and_weapon_ranges(self):
+        js = arena.render_patched_controller_js(
+            ("drone", "mbt", "missile", "scout"),
+            "s3.0.1",
+            include_terrain_speed=True,
+            include_objectives=True,
+            include_anti_air=True,
+        )
+        self.assertIn("usableWeapons", js)
+        self.assertIn('mode !== "none"', js)
+        self.assertIn("w.minRange", js)
+        self.assertIn("w.maxRange", js)
+        self.assertIn("lockTicks", js)
+        self.assertIn("target && target.canFire", js)
+
+        if shutil.which("node"):
+            harness = (
+                js
+                + "\n"
+                + "const rulesObj = "
+                + json.dumps(arena.SAMPLE_ARMOR_S3_RULES)
+                + ";\n"
+                + """
+const mapObj = { width: 128, height: 128, terrain: new Array(128 * 128).fill(0) };
+globalThis.controller.hello({ rules: rulesObj, map: mapObj, side: 0 });
+const obs = {
+  objectives: [{ x: 64 * FP, y: 64 * FP, weight: 2, owner: -1, state: "open" }],
+  units: [
+    { id: 1, kind: "drone", x: 10 * FP, y: 10 * FP, heading: 0 },
+    { id: 2, kind: "mbt", x: 10 * FP, y: 10 * FP, heading: 0, ammo: 5 },
+    { id: 4, kind: "missile", x: 10 * FP, y: 10 * FP, heading: 0, ammo: 4, lockProgress: 10 },
+    { id: 5, kind: "missile", x: 10 * FP, y: 10 * FP, heading: 0, ammo: 4, lockProgress: 50 }
+  ],
+  enemies: [
+    { id: 99, kind: "mbt", side: 1, air: false, x: 12 * FP, y: 10 * FP }
+  ]
+};
+const closeOrders = globalThis.controller.tick(obs);
+const farOrders = globalThis.controller.tick({
+  objectives: obs.objectives,
+  units: [{ id: 2, kind: "mbt", x: 10 * FP, y: 10 * FP, heading: 0, ammo: 5 }],
+  enemies: [{ id: 99, kind: "mbt", side: 1, air: false, x: 90 * FP, y: 10 * FP }]
+});
+const midRangeMissiles = globalThis.controller.tick({
+  objectives: obs.objectives,
+  units: [
+    { id: 4, kind: "missile", x: 10 * FP, y: 10 * FP, heading: 0, ammo: 4, lockProgress: 10 },
+    { id: 5, kind: "missile", x: 10 * FP, y: 10 * FP, heading: 0, ammo: 4, lockProgress: 50 }
+  ],
+  enemies: [{ id: 99, kind: "mbt", side: 1, air: false, x: 20 * FP, y: 10 * FP }]
+});
+console.log(JSON.stringify({ closeOrders, farOrders, midRangeMissiles }));
+"""
+            )
+            proc = subprocess.run(
+                ["node", "-e", harness],
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=15,
+            )
+            out = json.loads(proc.stdout)
+            by_id = {o["id"]: o for o in out["closeOrders"]}
+            # Unarmed drone never fires even at close range
+            self.assertFalse(by_id[1]["fire"])
+            # Armed MBT within maxRange (2 tiles <= 30 tiles) fires
+            self.assertTrue(by_id[2]["fire"])
+            # Missile inside minRange (2 tiles < 6 tiles) does NOT fire
+            self.assertFalse(by_id[4]["fire"])
+            self.assertFalse(by_id[5]["fire"])
+            # MBT enemy 80 tiles away (> 30 tiles maxRange) does NOT fire
+            self.assertFalse(out["farOrders"][0]["fire"])
+            # Missile at 10 tiles (>= 6 minRange, <= 40 maxRange): unlocked waits, locked fires
+            mid_by_id = {o["id"]: o for o in out["midRangeMissiles"]}
+            self.assertFalse(mid_by_id[4]["fire"])
+            self.assertTrue(mid_by_id[5]["fire"])
 
     def test_offline_optimization_loop_converges_within_budget(self):
         result = arena.run_optimization_loop(

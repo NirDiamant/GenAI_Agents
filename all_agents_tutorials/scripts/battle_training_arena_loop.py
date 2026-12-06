@@ -105,7 +105,14 @@ SAMPLE_ARMOR_S3_RULES: Dict[str, Any] = {
             "sensorRange": 786432,
             "captureWeight": 1,
             "air": False,
-            "gun": {"mode": "indirect", "damage": 60, "maxRange": 3932160, "reload": 140, "antiAir": False},
+            "gun": {
+                "mode": "indirect",
+                "damage": 60,
+                "minRange": 655360,
+                "maxRange": 3932160,
+                "reload": 140,
+                "antiAir": False,
+            },
             "secondary": {"mode": "direct", "damage": 6, "maxRange": 524288, "reload": 30, "antiAir": True},
         },
         "drone": {
@@ -126,7 +133,15 @@ SAMPLE_ARMOR_S3_RULES: Dict[str, Any] = {
             "sensorRange": 1179648,
             "captureWeight": 1,
             "air": False,
-            "gun": {"mode": "direct", "damage": 70, "maxRange": 2621440, "reload": 200, "antiAir": False},
+            "gun": {
+                "mode": "direct",
+                "damage": 70,
+                "minRange": 393216,
+                "maxRange": 2621440,
+                "reload": 200,
+                "lockTicks": 50,
+                "antiAir": False,
+            },
         },
         "engineer": {
             "kind": "engineer",
@@ -209,7 +224,12 @@ class DraftPlan:
 
 @dataclass(frozen=True)
 class ReplayTelemetry:
-    """Compact deterministic telemetry summary from a local or arena replay."""
+    """Compact deterministic pre-flight heuristic telemetry estimate.
+
+    Note: ``simulate_replay_telemetry`` produces a deterministic static-heuristic
+    estimate (``is_heuristic_estimate=True``) so the tutorial runs offline without
+    Node or an arena account; pair with ``node local-test.mjs`` for true engine runs.
+    """
 
     seed: int
     map_family: str
@@ -220,6 +240,7 @@ class ReplayTelemetry:
     anti_air_shots: int
     idle_unit_ticks: int
     score_delta: int
+    is_heuristic_estimate: bool = True
 
 
 @dataclass(frozen=True)
@@ -261,6 +282,7 @@ class OptimizationState(TypedDict, total=False):
     evaluation: Dict[str, Any]
     readiness_score: float
     best_score: float
+    best_rank: Optional[Tuple[int, float, int, int]]
     best_js: str
     iteration: int
     max_iterations: int
@@ -271,6 +293,10 @@ class OptimizationState(TypedDict, total=False):
 
 def parse_sse_json_rpc(raw_body: str) -> Dict[str, Any]:
     """Parse a Streamable HTTP MCP response encoded as SSE or plain JSON.
+
+    Follows the SSE specification by buffering consecutive ``data:`` lines within
+    each event block (delimited by blank lines) and joining them with ``"\\n"``
+    before JSON decoding.
 
     Args:
         raw_body: Raw UTF-8 HTTP response text from an MCP server.
@@ -289,17 +315,29 @@ def parse_sse_json_rpc(raw_body: str) -> Dict[str, Any]:
     payload: Optional[Dict[str, Any]] = None
     if text.startswith("{"):
         try:
-            payload = json.loads(text)
+            decoded = json.loads(text)
+            if isinstance(decoded, dict):
+                payload = decoded
         except json.JSONDecodeError as exc:
             raise MCPProtocolError(f"Invalid JSON response from MCP server: {exc}") from exc
     else:
-        data_lines: List[str] = []
-        for line in text.splitlines():
+        events: List[str] = []
+        current_data: List[str] = []
+        for line in raw_body.splitlines():
+            if not line.strip():
+                if current_data:
+                    events.append("\n".join(current_data))
+                    current_data = []
+                continue
             if line.startswith("data:"):
-                chunk = line[5:].strip()
-                if chunk:
-                    data_lines.append(chunk)
-        for candidate in reversed(data_lines):
+                value = line[5:]
+                if value.startswith(" "):
+                    value = value[1:]
+                current_data.append(value)
+        if current_data:
+            events.append("\n".join(current_data))
+
+        for candidate in reversed(events):
             try:
                 decoded = json.loads(candidate)
                 if isinstance(decoded, dict):
@@ -385,9 +423,39 @@ class BattleTrainingMCPClient:
         parsed = parse_sse_json_rpc(raw_body)
         return parsed.get("result", {})
 
+    def _notify(self, method: str, params: Optional[Dict[str, Any]] = None) -> None:
+        """Send a JSON-RPC 2.0 notification (no ``id``), accepting empty 200/202/204 responses."""
+        envelope: Dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            envelope["params"] = params
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": "GenAI-Agents-BattleTraining-Tutorial/1.0",
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+
+        req = urllib.request.Request(
+            self.endpoint,
+            data=json.dumps(envelope).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        status, resp_headers, raw_body = self._transport(req, self.timeout)
+        if status >= 400:
+            raise MCPProtocolError(
+                f"Unexpected HTTP status {status} for MCP notification {method}"
+            )
+        if "mcp-session-id" in resp_headers:
+            self.session_id = resp_headers["mcp-session-id"]
+        if status not in (202, 204) and raw_body.strip():
+            # Validate error envelopes if a server returns JSON/SSE on 200 OK.
+            parse_sse_json_rpc(raw_body)
+
     def initialize(self) -> Dict[str, Any]:
-        """Perform the MCP ``initialize`` handshake and return server metadata."""
-        return self._rpc(
+        """Perform the full MCP handshake (``initialize`` + ``notifications/initialized``)."""
+        result = self._rpc(
             "initialize",
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -398,6 +466,8 @@ class BattleTrainingMCPClient:
                 },
             },
         )
+        self._notify("notifications/initialized")
+        return result
 
     def list_tools(self) -> List[Dict[str, Any]]:
         """Return the tool descriptors advertised by the MCP server."""
@@ -609,23 +679,160 @@ def optimize_squad_draft(rules: Dict[str, Any], profile: str = "combined_arms") 
     )
 
 
+def _strip_js_comments_and_strings(source: str, strip_strings: bool = True) -> str:
+    """Strip JS comments and optionally string literal contents without regex edge cases.
+
+    Stripping both comments and string literals ensures that decoy prose or
+    string constants (e.g. ``const s = "rules.terrainSpeed";``) cannot fool
+    static rules checks.
+    """
+    out: List[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        # Line comment
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+            continue
+        # Block comment
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (source[i] == "*" and source[i + 1] == "/"):
+                if source[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+            continue
+        # String or template literal
+        if ch in ("'", '"', "`"):
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                cur = source[i]
+                if cur == "\\" and i + 1 < n:
+                    if not strip_strings:
+                        out.append(cur)
+                        out.append(source[i + 1])
+                    i += 2
+                    continue
+                if cur == quote:
+                    out.append(quote)
+                    i += 1
+                    break
+                if not strip_strings:
+                    out.append(cur)
+                elif cur == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _strip_js_comments(source: str) -> str:
-    """Remove JavaScript line and block comments so comments cannot spoof static checks."""
-    without_block = re.sub(r"/\*[\s\S]*?\*/", "", source)
-    return re.sub(r"//[^\n]*", "", without_block)
+    """Remove JavaScript line and block comments while preserving string literals."""
+    return _strip_js_comments_and_strings(source, strip_strings=False)
+
+
+def _extract_balanced_brace_block(text: str, open_brace_index: int) -> Optional[str]:
+    """Return the substring inside balanced ``{ ... }`` starting at ``open_brace_index``."""
+    if open_brace_index < 0 or open_brace_index >= len(text) or text[open_brace_index] != "{":
+        return None
+    depth = 0
+    for idx in range(open_brace_index, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_index + 1 : idx]
+    return None
+
+
+def _extract_controller_object_body(code: str) -> Optional[str]:
+    """Extract the body of ``globalThis.controller = { ... }`` (or bound object)."""
+    direct = re.search(r"\bglobalThis\.controller\s*=\s*\{", code)
+    if direct:
+        return _extract_balanced_brace_block(code, direct.end() - 1)
+    ident_match = re.search(r"\bglobalThis\.controller\s*=\s*([A-Za-z_$][\w$]*)\b", code)
+    if ident_match:
+        ident = re.escape(ident_match.group(1))
+        decl = re.search(rf"\b(?:const|let|var)\s+{ident}\s*=\s*\{{", code)
+        if decl:
+            return _extract_balanced_brace_block(code, decl.end() - 1)
+    return None
+
+
+def _has_controller_hook(controller_body: Optional[str], hook: str) -> bool:
+    """Return True when ``hook`` is defined as a method/property on the controller object."""
+    if not controller_body:
+        return False
+    method_pattern = rf"(?:^|[,{{;\s])\s*(?:async\s+)?{hook}\s*\("
+    prop_pattern = rf"(?:^|[,{{;\s])\s*{hook}\s*:\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*)"
+    return bool(re.search(method_pattern, controller_body) or re.search(prop_pattern, controller_body))
+
+
+def _extract_draft_method_body(code: str) -> Optional[str]:
+    """Extract the balanced body of ``draft(...) { ... }`` from the exported controller."""
+    controller_body = _extract_controller_object_body(code)
+    if not controller_body:
+        return None
+    match = re.search(r"(?:^|[,{\s])\s*draft\s*(?:\([^)]*\)|:\s*function\s*\([^)]*\))\s*\{", controller_body)
+    if not match:
+        return None
+    return _extract_balanced_brace_block(controller_body, match.end() - 1)
 
 
 def extract_draft_picks_from_js(source: str) -> Tuple[str, ...]:
-    """Extract the first string-array literal inside ``draft(h)`` for static verification."""
+    """Extract the returned squad array inside ``globalThis.controller.draft(h)``.
+
+    Ignores preliminary helper arrays (e.g. ``const banned = ["drone"];``) by
+    resolving the actual ``return`` statement — either a returned array literal
+    or an identifier whose array declaration is returned directly or via ternary.
+    """
     code = _strip_js_comments(source)
-    draft_block = re.search(r"draft\s*\([^)]*\)\s*\{([\s\S]{0,600}?)\}", code)
-    if not draft_block:
+    draft_body = _extract_draft_method_body(code)
+    if not draft_body:
         return ()
-    arr_match = re.search(r"\[([^\]]+)\]", draft_block.group(1))
-    if not arr_match:
-        return ()
-    picks = re.findall(r"""["']([a-z0-9_-]+)["']""", arr_match.group(1))
-    return tuple(picks)
+
+    # Collect local array variable declarations inside draft()
+    declared_arrays: Dict[str, Tuple[str, ...]] = {}
+    for decl in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]",
+        draft_body,
+    ):
+        picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", decl.group(2)))
+        declared_arrays[decl.group(1)] = picks
+
+    # Inspect return statements in order, skipping guard returns like `return undefined;`
+    for ret in re.finditer(r"\breturn\b([^;}\n]*)", draft_body):
+        expr = ret.group(1).strip()
+        if not expr or expr in {"undefined", "null"}:
+            continue
+        # Direct array literal return (including inside a ternary branch)
+        lit_match = re.search(r"\[([^\]]+)\]", expr)
+        if lit_match:
+            picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", lit_match.group(1)))
+            if picks:
+                return picks
+        # Ternary return referencing a declared variable: `cond ? pick : undefined`
+        ternary = re.search(r"\?\s*([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)", expr)
+        if ternary:
+            for branch in (ternary.group(1), ternary.group(2)):
+                if branch in declared_arrays:
+                    return declared_arrays[branch]
+        # Direct identifier return: `return pick`
+        ident = re.match(r"^([A-Za-z_$][\w$]*)$", expr)
+        if ident and ident.group(1) in declared_arrays:
+            return declared_arrays[ident.group(1)]
+    return ()
 
 
 def simulate_replay_telemetry(
@@ -634,27 +841,44 @@ def simulate_replay_telemetry(
     seed: int = 42,
     map_family: str = "city",
 ) -> ReplayTelemetry:
-    """Deterministically estimate replay telemetry for a controller on a Season 3 map.
+    """Deterministically estimate pre-flight replay telemetry for a controller.
 
-    This local surrogate lets the tutorial and tests run end-to-end without requiring
-    a live battle.training account or Node runtime, while reflecting the exact rules
-    features checked by the arena smoke test (dynamic ``terrainSpeed`` passability,
-    legal draft, objective weighting, anti-air targeting, and non-idle throttle logic).
+    This local heuristic surrogate (``is_heuristic_estimate=True``) lets the tutorial
+    and offline tests run without a battle.training account or Node runtime, while
+    reflecting the rules features checked by the arena smoke test (exported
+    ``globalThis.controller``, dynamic ``terrainSpeed`` passability, legal draft,
+    objective weighting, anti-air targeting, and non-idle throttle logic).
     """
-    code = _strip_js_comments(source)
-    uses_terrain_speed = "terrainSpeed" in code
-    has_objectives = "objectives" in code and "weight" in code
-    has_anti_air = "air" in code and ("antiAir" in code or "drone" in code)
-    has_active_throttle = bool(re.search(r"throttle\s*:\s*(?!0(?:\.0+)?\b)\S", code))
+    code = _strip_js_comments_and_strings(source, strip_strings=True)
+    controller_body = _extract_controller_object_body(code)
+    has_contract = (
+        controller_body is not None
+        and _has_controller_hook(controller_body, "hello")
+        and _has_controller_hook(controller_body, "tick")
+    )
+    uses_terrain_speed = bool(has_contract and re.search(r"\bterrainSpeed\b", code))
+    has_objectives = bool(
+        has_contract and re.search(r"\bobjectives\b", code) and re.search(r"\bweight\b", code)
+    )
+    has_anti_air = bool(
+        has_contract and re.search(r"\bair\b", code) and re.search(r"\bantiAir\b", code)
+    )
+    has_active_throttle = bool(
+        has_contract and re.search(r"\bthrottle\s*:\s*(?!0(?:\.0+)?\b)\S", controller_body or "")
+    )
 
-    picks = extract_draft_picks_from_js(code)
+    picks = extract_draft_picks_from_js(source)
     draft_rules = rules.get("draft") or {}
     costs = draft_rules.get("costs") or {}
     roster = set(draft_rules.get("roster") or [])
+    units = rules.get("units") or {}
+    armed_count = sum(1 for p in picks if p in units and _is_armed_unit(units[p]))
     legal_draft = (
-        draft_rules.get("min", 1) <= len(picks) <= draft_rules.get("max", 5)
+        has_contract
+        and draft_rules.get("min", 1) <= len(picks) <= draft_rules.get("max", 5)
         and all(p in roster for p in picks)
         and sum(int(costs.get(p, 999)) for p in picks) <= int(draft_rules.get("budget", 12))
+        and armed_count >= int(draft_rules.get("minArmed", 1))
     )
 
     terrain_traps = 0 if uses_terrain_speed else (2 if map_family == "city" else 1)
@@ -662,7 +886,7 @@ def simulate_replay_telemetry(
     objectives_captured = (3 if has_objectives else 0) + (1 if legal_draft and has_active_throttle else 0)
     anti_air_shots = 14 if has_anti_air else 0
     ticks_survived = 4800 if (uses_terrain_speed and legal_draft and has_active_throttle) else 1950
-    friendly_fire = 0 if "friendly" not in code or "side" in code else 1
+    friendly_fire = 0 if (not re.search(r"\bfriendly\b", code) or re.search(r"\bside\b", code)) else 1
 
     score_delta = (
         objectives_captured * 140
@@ -683,6 +907,7 @@ def simulate_replay_telemetry(
         anti_air_shots=anti_air_shots,
         idle_unit_ticks=idle_ticks,
         score_delta=score_delta,
+        is_heuristic_estimate=True,
     )
 
 
@@ -691,40 +916,43 @@ def diagnose_controller_and_replay(
     rules: Dict[str, Any],
     telemetry: ReplayTelemetry,
 ) -> EvaluationReport:
-    """Run deterministic static rules checks and replay diagnostics.
+    """Run deterministic static rules checks and pre-flight replay diagnostics.
 
-    Every deduction maps to an actionable ``DiagnosticFinding`` so the next iteration
-    of the agent receives concrete evidence rather than vague self-critique.
+    Strips both comments and string literals before scanning for controller
+    features and scopes lifecycle hook checks strictly inside the exported
+    ``globalThis.controller`` object so decoy strings or unrelated top-level
+    helper functions cannot bypass the gate.
     """
-    code = _strip_js_comments(source)
+    code = _strip_js_comments_and_strings(source, strip_strings=True)
+    controller_body = _extract_controller_object_body(code)
     findings: List[DiagnosticFinding] = []
     score = 100.0
 
-    # 1. Controller contract hooks
-    if "globalThis.controller" not in code:
+    # 1. Controller contract hooks scoped strictly to the exported controller object
+    if controller_body is None:
         findings.append(
             DiagnosticFinding(
                 code="CTRL_EXPORT",
                 severity="critical",
-                message="Missing `globalThis.controller` export required by the arena sandbox.",
+                message="Missing `globalThis.controller = { ... }` export required by the arena sandbox.",
                 fix_hint="Assign `{ draft(h), hello(h), tick(obs) }` to `globalThis.controller`.",
             )
         )
         score -= 35.0
     for hook in ("hello", "tick"):
-        if not re.search(rf"\b{hook}\s*\(", code):
+        if not _has_controller_hook(controller_body, hook):
             findings.append(
                 DiagnosticFinding(
                     code=f"CTRL_MISSING_{hook.upper()}",
                     severity="critical",
-                    message=f"Controller is missing required `{hook}()` lifecycle method.",
+                    message=f"Exported controller is missing required `{hook}()` lifecycle method.",
                     fix_hint=f"Implement `{hook}()` on `globalThis.controller`.",
                 )
             )
             score -= 25.0
 
     # 2. Season 3 dynamic terrain passability check (avoids class 8 buildings)
-    uses_terrain_speed = "terrainSpeed" in code
+    uses_terrain_speed = bool(controller_body is not None and re.search(r"\bterrainSpeed\b", code))
     if not uses_terrain_speed:
         impassable = sorted(
             int(k) for k, v in (rules.get("terrainSpeed") or {}).items() if int(v) == 0
@@ -742,8 +970,8 @@ def diagnose_controller_and_replay(
         )
         score -= 28.0
 
-    # 3. Draft budget & roster validation
-    picks = extract_draft_picks_from_js(code)
+    # 3. Draft budget & roster validation (scoped to controller.draft's actual return)
+    picks = extract_draft_picks_from_js(source)
     draft_rules = rules.get("draft") or {}
     costs = draft_rules.get("costs") or {}
     roster = set(draft_rules.get("roster") or [])
@@ -758,7 +986,7 @@ def diagnose_controller_and_replay(
             DiagnosticFinding(
                 code="DRAFT_MISSING",
                 severity="warning",
-                message="No explicit `draft(h)` squad list detected; controller relies on default squad.",
+                message="No explicit `draft(h)` squad list detected on `globalThis.controller`; relies on default squad.",
                 fix_hint="Implement `draft(h)` returning an optimized budget-validated squad array.",
             )
         )
@@ -781,8 +1009,12 @@ def diagnose_controller_and_replay(
             )
             score -= 22.0
 
-    # 4. Objective prioritization and anti-air focus
-    has_objectives = "objectives" in code and "weight" in code
+    # 4. Objective prioritization and anti-air focus (string- and comment-stripped)
+    has_objectives = bool(
+        controller_body is not None
+        and re.search(r"\bobjectives\b", code)
+        and re.search(r"\bweight\b", code)
+    )
     if not has_objectives:
         findings.append(
             DiagnosticFinding(
@@ -794,7 +1026,11 @@ def diagnose_controller_and_replay(
         )
         score -= 12.0
 
-    has_anti_air = "air" in code and ("antiAir" in code or "drone" in code)
+    has_anti_air = bool(
+        controller_body is not None
+        and re.search(r"\bair\b", code)
+        and re.search(r"\bantiAir\b", code)
+    )
     if not has_anti_air:
         findings.append(
             DiagnosticFinding(
@@ -889,24 +1125,73 @@ def render_patched_controller_js(
 }"""
     )
     target_fn = (
-        """function pickTarget(unit, enemies) {
-  const spec = rules.units[unit.kind] || {};
-  const canAntiAir = Boolean((spec.gun && spec.gun.antiAir) || (spec.secondary && spec.secondary.antiAir));
-  let best = null, bestScore = -1;
+        """function usableWeapons(unit, spec) {
+  const weapons = [];
+  const primary = spec.gun;
+  if (primary && primary.mode && primary.mode !== "none" && (primary.maxRange || 0) > 0) {
+    if (unit.ammo === undefined || unit.ammo > 0) {
+      weapons.push(primary);
+    }
+  }
+  const secondary = spec.secondary;
+  if (secondary && secondary.mode && secondary.mode !== "none" && (secondary.maxRange || 0) > 0) {
+    weapons.push(secondary);
+  }
+  return weapons;
+}
+
+function pickTarget(unit, enemies) {
+  const spec = (rules.units && rules.units[unit.kind]) || {};
+  const weapons = usableWeapons(unit, spec);
+  if (weapons.length === 0) return null;
+  let best = null, bestScore = -1, bestCanFire = false;
   for (const e of enemies || []) {
     if (e.side === side) continue;
-    if (e.air && !canAntiAir) continue;
-    const d = Math.hypot(e.x - unit.x, e.y - unit.y) / FP;
-    const airBonus = (e.air || e.kind === "drone") && canAntiAir ? 2.2 : 1.0;
-    const score = airBonus / (1 + d);
-    if (score > bestScore) { bestScore = score; best = e; }
+    const distFp = Math.hypot(e.x - unit.x, e.y - unit.y);
+    let matchedWeapon = null;
+    for (const w of weapons) {
+      if (e.air && !w.antiAir) continue;
+      if (distFp >= (w.minRange || 0) && distFp <= w.maxRange) {
+        matchedWeapon = w;
+        break;
+      }
+    }
+    if (!matchedWeapon) continue;
+    const lockReady = !matchedWeapon.lockTicks || unit.lockProgress === undefined || unit.lockProgress >= matchedWeapon.lockTicks;
+    const airBonus = (e.air || e.kind === "drone") && matchedWeapon.antiAir ? 2.2 : 1.0;
+    const score = airBonus / (1 + distFp / FP);
+    if (score > bestScore) {
+      bestScore = score;
+      best = e;
+      bestCanFire = lockReady;
+    }
   }
-  return best;
+  return best ? { enemy: best, canFire: bestCanFire } : null;
 }"""
         if include_anti_air
-        else """function pickTarget(unit, enemies) {
+        else """function usableWeapons(unit, spec) {
+  const weapons = [];
+  const primary = spec.gun;
+  if (primary && primary.mode && primary.mode !== "none" && (primary.maxRange || 0) > 0) {
+    if (unit.ammo === undefined || unit.ammo > 0) {
+      weapons.push(primary);
+    }
+  }
+  return weapons;
+}
+
+function pickTarget(unit, enemies) {
+  const spec = (rules.units && rules.units[unit.kind]) || {};
+  const weapons = usableWeapons(unit, spec);
+  if (weapons.length === 0) return null;
+  const w = weapons[0];
   for (const e of enemies || []) {
-    if (e.side !== side && !e.air) return e;
+    if (e.side === side || e.air) continue;
+    const distFp = Math.hypot(e.x - unit.x, e.y - unit.y);
+    if (distFp >= (w.minRange || 0) && distFp <= w.maxRange) {
+      const lockReady = !w.lockTicks || unit.lockProgress === undefined || unit.lockProgress >= w.lockTicks;
+      return { enemy: e, canFire: lockReady };
+    }
   }
   return null;
 }"""
@@ -964,8 +1249,8 @@ globalThis.controller = {{
         id: u.id,
         throttle: passable(aheadX, aheadY) ? 1 : 0.35,
         steer,
-        aim: target ? bearing(u.x, u.y, target.x, target.y) : desired,
-        fire: Boolean(target),
+        aim: target ? bearing(u.x, u.y, target.enemy.x, target.enemy.y) : desired,
+        fire: Boolean(target && target.canFire),
       }});
     }}
     return orders;
@@ -1027,15 +1312,21 @@ def deterministic_tactical_mutator(
 StrategistFn = Callable[[OptimizationState], Tuple[str, List[str]]]
 
 
-def make_openai_strategist(model: Optional[str] = None) -> StrategistFn:
+def make_openai_strategist(
+    model: Optional[str] = None,
+    allow_llm: bool = True,
+) -> StrategistFn:
     """Create an optional LLM-backed strategist using ``OPENAI_MODEL`` from the environment.
 
-    Falls back cleanly if ``OPENAI_API_KEY`` is unset or if ``langchain_openai`` is
-    not installed, so tutorial readers never hit an unexpected crash offline.
+    Guarantees offline safety: whenever ``state.get("offline", False)`` is True (or
+    ``allow_llm=False``), this always routes to ``deterministic_tactical_mutator``
+    without touching ``ChatOpenAI`` or the network, even if ``OPENAI_API_KEY`` is set.
     """
     resolved_model = model or os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
 
     def _strategist(state: OptimizationState) -> Tuple[str, List[str]]:
+        if state.get("offline", False) or not allow_llm:
+            return deterministic_tactical_mutator(state)
         if not os.getenv("OPENAI_API_KEY"):
             return deterministic_tactical_mutator(state)
         try:
@@ -1100,6 +1391,7 @@ def make_nodes(
         updated["max_iterations"] = int(updated.get("max_iterations", 4))
         updated["target_score"] = float(updated.get("target_score", 90.0))
         updated["best_score"] = float(updated.get("best_score", -1.0))
+        updated["best_rank"] = updated.get("best_rank")
         updated["best_js"] = updated.get("best_js") or updated["candidate_js"]
         updated["history"] = list(updated.get("history") or [])
         updated["status"] = "context_loaded"
@@ -1132,7 +1424,15 @@ def make_nodes(
         }
         updated["readiness_score"] = report.readiness_score
 
-        if report.readiness_score >= updated.get("best_score", -1.0):
+        current_rank = (
+            1 if report.passed else 0,
+            report.readiness_score,
+            -len(report.findings),
+            telemetry.score_delta,
+        )
+        prev_rank = updated.get("best_rank")
+        if prev_rank is None or current_rank > tuple(prev_rank):
+            updated["best_rank"] = current_rank
             updated["best_score"] = report.readiness_score
             updated["best_js"] = candidate
 
