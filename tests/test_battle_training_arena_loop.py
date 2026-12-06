@@ -445,6 +445,35 @@ class DiagnosticsAndOptimizationLoopTests(unittest.TestCase):
         self.assertTrue(bl_rep.passed)
         self.assertEqual(bl_rep.readiness_score, 100.0)
 
+        computed_elem_js = (
+            'const x = "x";\n'
+            "globalThis.controller = {\n"
+            '  draft: () => ["scout" + x, "scout", "mbt", "mbt"],\n'
+            f"  {base_methods}\n"
+            "};"
+        )
+        comp_tel = arena.simulate_replay_telemetry(computed_elem_js, arena.SAMPLE_ARMOR_S3_RULES)
+        comp_rep = arena.diagnose_controller_and_replay(
+            computed_elem_js, arena.SAMPLE_ARMOR_S3_RULES, comp_tel
+        )
+        self.assertFalse(comp_rep.passed)
+        self.assertIn("DRAFT_UNVERIFIABLE", {f.code for f in comp_rep.findings})
+
+        shadowed_sibling_js = (
+            'const squad = ["drone", "drone", "drone"];\n'
+            "globalThis.controller = {\n"
+            "  draft: () => squad,\n"
+            f"  {base_methods}\n"
+            "};\n"
+            'function unrelatedHelper() { const squad = ["scout", "scout", "mbt", "mbt"]; return squad; }\n'
+        )
+        sh_tel = arena.simulate_replay_telemetry(shadowed_sibling_js, arena.SAMPLE_ARMOR_S3_RULES)
+        sh_rep = arena.diagnose_controller_and_replay(
+            shadowed_sibling_js, arena.SAMPLE_ARMOR_S3_RULES, sh_tel
+        )
+        self.assertFalse(sh_rep.passed)
+        self.assertIn("DRAFT_ILLEGAL", {f.code for f in sh_rep.findings})
+
     def test_tie_score_does_not_replace_retained_best_controller(self):
         first_candidate = (
             "// MARKER_FIRST_BEST\n"

@@ -1028,12 +1028,14 @@ def _resolve_draft_expression(
         inner = cleaned[1:-1].strip()
         if not inner:
             return [], True
-        picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", inner))
-        # Reject mixed/dynamic array elements if string literals don't cover comma items
         items = [part.strip() for part in inner.split(",") if part.strip()]
-        if picks and len(picks) == len(items):
-            return [picks], False
-        return [], True
+        picks_list: List[str] = []
+        for item in items:
+            m = re.match(r"""^["']([a-z0-9_-]+)["']$""", item)
+            if not m:
+                return [], True
+            picks_list.append(m.group(1))
+        return ([tuple(picks_list)], False) if picks_list else ([], True)
 
     ident = re.match(r"^([A-Za-z_$][\w$]*)$", cleaned)
     if ident:
@@ -1044,6 +1046,68 @@ def _resolve_draft_expression(
         return [], True
 
     return [], True
+
+
+def _strip_brace_blocks_at_depth(code: str) -> str:
+    """Replace top-level ``{ ... }`` block contents with spaces so only module-scope code remains."""
+    out: List[str] = []
+    depth = 0
+    in_str: Optional[str] = None
+    i = 0
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if in_str is not None:
+            if depth == 0:
+                out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                if depth == 0:
+                    out.append(code[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+            if depth == 0:
+                out.append(ch)
+        elif ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        else:
+            out.append(ch if depth == 0 else " ")
+        i += 1
+    return "".join(out)
+
+
+def _collect_literal_arrays(scope_text: str) -> Dict[str, Tuple[str, ...]]:
+    """Collect static string-literal array declarations in ``scope_text``."""
+    declared: Dict[str, Tuple[str, ...]] = {}
+    for decl in re.finditer(
+        r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]",
+        scope_text,
+        flags=re.DOTALL,
+    ):
+        inner = decl.group(2).strip()
+        if not inner:
+            declared[decl.group(1)] = ()
+            continue
+        items = [part.strip() for part in inner.split(",") if part.strip()]
+        parsed: List[str] = []
+        all_literal = True
+        for item in items:
+            m = re.match(r"""^["']([a-z0-9_-]+)["']$""", item)
+            if not m:
+                all_literal = False
+                break
+            parsed.append(m.group(1))
+        declared[decl.group(1)] = tuple(parsed) if all_literal else ()
+    return declared
 
 
 def extract_draft_candidates_from_js(source: str) -> Tuple[List[Tuple[str, ...]], bool]:
@@ -1057,16 +1121,9 @@ def extract_draft_candidates_from_js(source: str) -> Tuple[List[Tuple[str, ...]]
     if not draft_body:
         return [], False
 
-    # Collect module-level and draft-local array variable declarations (including multiline)
-    declared_arrays: Dict[str, Tuple[str, ...]] = {}
-    for scope_text in (code, draft_body):
-        for decl in re.finditer(
-            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]",
-            scope_text,
-            flags=re.DOTALL,
-        ):
-            picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", decl.group(2)))
-            declared_arrays[decl.group(1)] = picks
+    # Collect module-scope declarations first, then draft-local declarations (never sibling functions)
+    declared_arrays = _collect_literal_arrays(_strip_brace_blocks_at_depth(code))
+    declared_arrays.update(_collect_literal_arrays(draft_body))
 
     candidates: List[Tuple[str, ...]] = []
     has_unverifiable = False
