@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="520" viewBox="0 0 1100 520" role="img" aria-labelledby="title desc">
+  <title id="title">Iterative tactical bot-optimization agent architecture</title>
+  <desc id="desc">A LangGraph optimization loop ingests live battle.training rules over Streamable HTTP MCP, computes a budget-valid squad draft, runs deterministic static and replay diagnostics, and either finishes on convergence/budget exhaustion or mutates the JavaScript controller and re-evaluates.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#475569"/></marker>
+    <marker id="arrow-green" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#16a34a"/></marker>
+    <marker id="arrow-amber" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto"><path d="M0,0 L0,6 L9,3 z" fill="#d97706"/></marker>
+    <style>
+      .box{rx:18;stroke-width:2}.label{font:600 19px system-ui,sans-serif;fill:#0f172a}.small{font:14px system-ui,sans-serif;fill:#334155}.edge{stroke:#475569;stroke-width:3;fill:none;marker-end:url(#arrow)}
+    </style>
+  </defs>
+  <rect width="1100" height="520" rx="28" fill="#f8fafc"/>
+  <text x="550" y="48" text-anchor="middle" class="label" font-size="25">Iterative Tactical Bot-Optimization Loop (LangGraph + battle.training MCP)</text>
+
+  <rect class="box" x="40" y="120" width="215" height="115" fill="#dbeafe" stroke="#2563eb"/>
+  <text x="147" y="160" text-anchor="middle" class="label">1. Ingest Arena</text>
+  <text x="147" y="186" text-anchor="middle" class="small">Streamable HTTP MCP</text>
+  <text x="147" y="208" text-anchor="middle" class="small">rules · starter · ladders</text>
+
+  <rect class="box" x="305" y="120" width="210" height="115" fill="#ede9fe" stroke="#7c3aed"/>
+  <text x="410" y="160" text-anchor="middle" class="label">2. Plan Draft</text>
+  <text x="410" y="186" text-anchor="middle" class="small">exact budget search</text>
+  <text x="410" y="208" text-anchor="middle" class="small">min/max · minArmed</text>
+
+  <rect class="box" x="565" y="120" width="235" height="115" fill="#cffafe" stroke="#0891b2"/>
+  <text x="682" y="160" text-anchor="middle" class="label">3. Evaluate Candidate</text>
+  <text x="682" y="186" text-anchor="middle" class="small">terrainSpeed + draft gate</text>
+  <text x="682" y="208" text-anchor="middle" class="small">replay telemetry score</text>
+
+  <rect class="box" x="875" y="120" width="185" height="115" fill="#dcfce7" stroke="#16a34a"/>
+  <text x="967" y="162" text-anchor="middle" class="label">Verified Best</text>
+  <text x="967" y="188" text-anchor="middle" class="small">best_js + history</text>
+  <text x="967" y="210" text-anchor="middle" class="small">END</text>
+
+  <rect class="box" x="565" y="325" width="235" height="115" fill="#fef3c7" stroke="#d97706"/>
+  <text x="682" y="365" text-anchor="middle" class="label">4. Mutate Controller</text>
+  <text x="682" y="391" text-anchor="middle" class="small">LLM or deterministic</text>
+  <text x="682" y="413" text-anchor="middle" class="small">targeted finding fixes</text>
+
+  <path class="edge" d="M255 177 H305"/>
+  <path class="edge" d="M515 177 H565"/>
+  <path d="M800 177 H875" stroke="#16a34a" stroke-width="3" fill="none" marker-end="url(#arrow-green)"/>
+  <text x="837" y="156" text-anchor="middle" class="small" fill="#15803d">pass /</text>
+  <text x="837" y="172" text-anchor="middle" class="small" fill="#15803d">budget</text>
+
+  <path d="M725 235 V325" stroke="#d97706" stroke-width="3" fill="none" marker-end="url(#arrow-amber)"/>
+  <text x="815" y="284" text-anchor="middle" class="small" fill="#b45309">findings &amp; iter &lt; max</text>
+
+  <path d="M640 325 V235" stroke="#475569" stroke-width="3" fill="none" marker-end="url(#arrow)"/>
+  <text x="565" y="284" text-anchor="middle" class="small">re-score patch</text>
+
+  <rect x="210" y="470" width="680" height="28" rx="14" fill="#e2e8f0"/>
+  <text x="550" y="489" text-anchor="middle" class="small">Deterministic diagnostics gate every mutation; best_js is never overwritten by a regression</text>
+</svg>

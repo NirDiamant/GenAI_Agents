@@ -268,6 +268,7 @@ Chapter 27, from a while loop to a harness, is planned as a community notebook (
 | 62 | 🎓 **Educational** | [Plan Then Execute From Scratch](all_agents_tutorials/plan_then_execute_from_scratch.ipynb) | Pure Python + OpenAI | Planner, plan checks, assumption-triggered replans; injection test; step-by-step comparison with measured costs |
 | 63 | 🎓 **Educational** | [Reflection From Scratch](all_agents_tutorials/reflection_from_scratch.ipynb) | Pure Python + OpenAI | Self-review vs skeptical reviewer vs failing tests, evidence gate, fixes vs regressions, hidden tests |
 | 64 | 🎓 **Educational** | [Thinking Budgets From Scratch](all_agents_tutorials/thinking_budgets_from_scratch.ipynb) | Pure Python + OpenAI | Reasoning effort none-to-high vs checked retries, vote, picker and cascade on scored SQL |
+| 65 | 📊 **Analysis**   | [Tactical Bot-Optimization Agent (battle.training + LangGraph)](all_agents_tutorials/battle_training_tactical_agent_langgraph.ipynb) | LangGraph + MCP | Streamable HTTP MCP discovery, deterministic draft-budget optimization, bounded JS controller critique loop |
 
 Explore our extensive list of GenAI agent implementations, sorted by categories:
 
@@ -895,6 +896,14 @@ Explore our extensive list of GenAI agent implementations, sorted by categories:
 
     #### Implementation 🛠️
     Plain Python, sqlite3 and the OpenAI SDK with gpt-5.4-mini. It sweeps the effort levels and logs the reasoning tokens, cost and latency the API reports, runs best-of-5 search with three ways of picking a winner (vote, model picker, check), and replays a cascade from the logged calls. Deliberately misread versions of the answer key diagnose each wrong answer and expose what the check cannot see.
+
+65. **[Tactical Bot-Optimization Agent (battle.training + LangGraph)](https://github.com/NirDiamant/GenAI_Agents/blob/main/all_agents_tutorials/battle_training_tactical_agent_langgraph.ipynb)**
+
+    #### Overview 🔎
+    An iterative tactical coding agent that connects to the live public `battle.training` Streamable HTTP MCP server (`https://api.battle.training/mcp`), solves a budget-constrained squad draft from the Season 3 (`s3.0.1`) ruleset, evaluates candidate JavaScript controllers with comment-stripped static rules checks and deterministic replay diagnostics, and refines the controller inside a bounded LangGraph loop. Runs offline with zero API keys and optionally upgrades its mutation step to `OPENAI_MODEL` (`gpt-4.1-mini` default) while keeping deterministic evaluation in control of acceptance and rollback.
+
+    #### Implementation 🛠️
+    Pairs a zero-dependency stdlib Streamable HTTP MCP client and exact combinatorial draft optimizer (`all_agents_tutorials/scripts/battle_training_arena_loop.py`) with a four-node LangGraph 1.x `StateGraph` (`ingest_arena_context` → `plan_draft` → `evaluate_candidate` ↔ `mutate_controller`) backed by `InMemorySaver` and offline unit/smoke tests in `tests/test_battle_training_arena_loop.py`.
 
 ### 🌟 Special Advanced Technique 🌟
 
