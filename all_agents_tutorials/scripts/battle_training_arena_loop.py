@@ -874,54 +874,217 @@ def _extract_draft_method_body(code: str) -> Optional[str]:
     return None
 
 
-def extract_draft_picks_from_js(source: str) -> Tuple[str, ...]:
-    """Extract the returned squad array inside ``globalThis.controller.draft(h)``.
+def _extract_return_expression(text: str, after_return_index: int) -> str:
+    """Extract a JS ``return`` expression, supporting multiline arrays/parens/ternaries."""
+    n = len(text)
+    idx = after_return_index
+    while idx < n and text[idx] in (" ", "\t", "\r"):
+        idx += 1
+    # In JS, a bare newline immediately after `return` terminates the statement (ASI).
+    if idx >= n or text[idx] in ("\n", ";", "}"):
+        return ""
+    begin = idx
+    paren = 0
+    bracket = 0
+    brace = 0
+    in_str: Optional[str] = None
+    while idx < n:
+        ch = text[idx]
+        if in_str is not None:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            idx += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if paren == 0 and bracket == 0 and brace == 0:
+                break
+            brace = max(0, brace - 1)
+        elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+            break
+        elif ch == "\n" and paren == 0 and bracket == 0 and brace == 0:
+            # Continue across newlines if expression continues with ternary/operator
+            rest = text[idx + 1 :].lstrip(" \t\r")
+            if not rest.startswith(("?", ":")):
+                break
+        idx += 1
+    return text[begin:idx].strip()
 
-    Supports method shorthand, function expressions, block-bodied and concise
-    expression-bodied arrow functions, and referenced top-level draft helpers.
-    Ignores preliminary helper arrays (e.g. ``const banned = ["drone"];``) by
-    resolving the actual ``return`` statement — either a returned array literal
-    or an identifier whose array declaration is returned directly or via ternary.
+
+def _strip_outer_parens(expr: str) -> str:
+    """Strip matching outer parentheses around a JS expression."""
+    out = expr.strip()
+    while out.startswith("(") and out.endswith(")"):
+        depth = 0
+        in_str: Optional[str] = None
+        balanced_wrap = True
+        for i, ch in enumerate(out):
+            if in_str is not None:
+                if ch == "\\":
+                    continue
+                if ch == in_str:
+                    in_str = None
+                continue
+            if ch in ("'", '"', "`"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(out) - 1:
+                    balanced_wrap = False
+                    break
+        if balanced_wrap and depth == 0:
+            out = out[1:-1].strip()
+        else:
+            break
+    return out
+
+
+def _split_top_level_ternary(expr: str) -> Optional[Tuple[str, str]]:
+    """If ``expr`` is a top-level ``cond ? consequent : alternate``, return both branches."""
+    paren = 0
+    bracket = 0
+    brace = 0
+    in_str: Optional[str] = None
+    q_idx: Optional[int] = None
+    ternary_depth = 0
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_str = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif paren == 0 and bracket == 0 and brace == 0:
+            if ch == "?":
+                # Ignore optional chaining `?.` and nullish coalescing `??`
+                nxt = expr[i + 1] if i + 1 < n else ""
+                if nxt not in (".", "?"):
+                    if q_idx is None:
+                        q_idx = i
+                    ternary_depth += 1
+            elif ch == ":" and q_idx is not None:
+                ternary_depth -= 1
+                if ternary_depth == 0:
+                    return (expr[q_idx + 1 : i].strip(), expr[i + 1 :].strip())
+        i += 1
+    return None
+
+
+def _resolve_draft_expression(
+    expr: str,
+    declared_arrays: Dict[str, Tuple[str, ...]],
+) -> Tuple[List[Tuple[str, ...]], bool]:
+    """Resolve all returned squad branches from a JS expression.
+
+    Returns ``(candidates, has_unverifiable_branch)``. Guard fallback branches
+    returning ``undefined`` or ``null`` are treated as valid arena defaults.
+    """
+    cleaned = _strip_outer_parens(expr)
+    if not cleaned or cleaned in {"undefined", "null"}:
+        return [], False
+
+    ternary = _split_top_level_ternary(cleaned)
+    if ternary is not None:
+        left_cands, left_unver = _resolve_draft_expression(ternary[0], declared_arrays)
+        right_cands, right_unver = _resolve_draft_expression(ternary[1], declared_arrays)
+        return left_cands + right_cands, (left_unver or right_unver)
+
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        inner = cleaned[1:-1].strip()
+        if not inner:
+            return [], True
+        picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", inner))
+        # Reject mixed/dynamic array elements if string literals don't cover comma items
+        items = [part.strip() for part in inner.split(",") if part.strip()]
+        if picks and len(picks) == len(items):
+            return [picks], False
+        return [], True
+
+    ident = re.match(r"^([A-Za-z_$][\w$]*)$", cleaned)
+    if ident:
+        name = ident.group(1)
+        if name in declared_arrays:
+            arr = declared_arrays[name]
+            return ([arr], False) if arr else ([], True)
+        return [], True
+
+    return [], True
+
+
+def extract_draft_candidates_from_js(source: str) -> Tuple[List[Tuple[str, ...]], bool]:
+    """Extract every possible returned squad array from ``globalThis.controller.draft(h)``.
+
+    Returns ``(candidates, has_unverifiable_branch)`` so callers can verify every
+    branch of conditional/multi-return drafts and catch multiline array returns.
     """
     code = _strip_js_comments(source)
     draft_body = _extract_draft_method_body(code)
     if not draft_body:
-        return ()
+        return [], False
 
-    # Collect module-level and draft-local array variable declarations
+    # Collect module-level and draft-local array variable declarations (including multiline)
     declared_arrays: Dict[str, Tuple[str, ...]] = {}
     for scope_text in (code, draft_body):
         for decl in re.finditer(
             r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\[([^\]]*)\]",
             scope_text,
+            flags=re.DOTALL,
         ):
             picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", decl.group(2)))
             declared_arrays[decl.group(1)] = picks
 
-    # Inspect return statements in order, skipping guard returns like `return undefined;`
-    for ret in re.finditer(r"\breturn\b([^;}\n]*)", draft_body):
-        expr = ret.group(1).strip()
-        while expr.startswith("(") and expr.endswith(")"):
-            expr = expr[1:-1].strip()
-        if not expr or expr in {"undefined", "null"}:
+    candidates: List[Tuple[str, ...]] = []
+    has_unverifiable = False
+    for ret in re.finditer(r"\breturn\b", draft_body):
+        expr = _extract_return_expression(draft_body, ret.end())
+        if not expr:
             continue
-        # Direct array literal return (including inside a ternary branch)
-        lit_match = re.search(r"\[([^\]]+)\]", expr)
-        if lit_match:
-            picks = tuple(re.findall(r"""["']([a-z0-9_-]+)["']""", lit_match.group(1)))
-            if picks:
-                return picks
-        # Ternary return referencing a declared variable: `cond ? pick : undefined`
-        ternary = re.search(r"\?\s*([A-Za-z_$][\w$]*)\s*:\s*([A-Za-z_$][\w$]*)", expr)
-        if ternary:
-            for branch in (ternary.group(1), ternary.group(2)):
-                if branch in declared_arrays and declared_arrays[branch]:
-                    return declared_arrays[branch]
-        # Direct identifier return: `return pick`
-        ident = re.match(r"^([A-Za-z_$][\w$]*)$", expr)
-        if ident and ident.group(1) in declared_arrays and declared_arrays[ident.group(1)]:
-            return declared_arrays[ident.group(1)]
-    return ()
+        branch_cands, branch_unver = _resolve_draft_expression(expr, declared_arrays)
+        candidates.extend(branch_cands)
+        if branch_unver:
+            has_unverifiable = True
+    return candidates, has_unverifiable
+
+
+def extract_draft_picks_from_js(source: str) -> Tuple[str, ...]:
+    """Extract the primary returned squad array inside ``globalThis.controller.draft(h)``."""
+    candidates, _ = extract_draft_candidates_from_js(source)
+    return candidates[0] if candidates else ()
 
 
 def simulate_replay_telemetry(
@@ -956,18 +1119,26 @@ def simulate_replay_telemetry(
         has_contract and re.search(r"\bthrottle\s*:\s*(?!0(?:\.0+)?\b)\S", controller_body or "")
     )
 
-    picks = extract_draft_picks_from_js(source)
+    draft_candidates, has_unverifiable_draft = extract_draft_candidates_from_js(source)
     draft_rules = rules.get("draft") or {}
     costs = draft_rules.get("costs") or {}
     roster = set(draft_rules.get("roster") or [])
     units = rules.get("units") or {}
-    armed_count = sum(1 for p in picks if p in units and _is_armed_unit(units[p]))
+
+    def _is_legal_candidate(candidate: Tuple[str, ...]) -> bool:
+        armed_count = sum(1 for p in candidate if p in units and _is_armed_unit(units[p]))
+        return (
+            draft_rules.get("min", 1) <= len(candidate) <= draft_rules.get("max", 5)
+            and all(p in roster for p in candidate)
+            and sum(int(costs.get(p, 999)) for p in candidate) <= int(draft_rules.get("budget", 12))
+            and armed_count >= int(draft_rules.get("minArmed", 1))
+        )
+
     legal_draft = (
         has_contract
-        and draft_rules.get("min", 1) <= len(picks) <= draft_rules.get("max", 5)
-        and all(p in roster for p in picks)
-        and sum(int(costs.get(p, 999)) for p in picks) <= int(draft_rules.get("budget", 12))
-        and armed_count >= int(draft_rules.get("minArmed", 1))
+        and bool(draft_candidates)
+        and not has_unverifiable_draft
+        and all(_is_legal_candidate(cand) for cand in draft_candidates)
     )
 
     terrain_traps = 0 if uses_terrain_speed else (2 if map_family == "city" else 1)
@@ -1059,8 +1230,8 @@ def diagnose_controller_and_replay(
         )
         score -= 28.0
 
-    # 3. Draft budget & roster validation (scoped to controller.draft's actual return)
-    picks = extract_draft_picks_from_js(source)
+    # 3. Draft budget & roster validation across every return branch of controller.draft
+    draft_candidates, has_unverifiable_draft = extract_draft_candidates_from_js(source)
     draft_rules = rules.get("draft") or {}
     costs = draft_rules.get("costs") or {}
     roster = set(draft_rules.get("roster") or [])
@@ -1071,7 +1242,7 @@ def diagnose_controller_and_replay(
     min_armed = int(draft_rules.get("minArmed", 1))
 
     has_draft_hook = _has_controller_hook(controller_body, "draft")
-    if not picks:
+    if not draft_candidates and not has_unverifiable_draft:
         if has_draft_hook:
             findings.append(
                 DiagnosticFinding(
@@ -1096,19 +1267,36 @@ def diagnose_controller_and_replay(
             )
             score -= 15.0
     else:
-        invalid_kinds = [k for k in picks if k not in roster]
-        total_cost = sum(int(costs.get(k, 999)) for k in picks)
-        armed_count = sum(1 for k in picks if k in units and _is_armed_unit(units[k]))
-        if invalid_kinds or len(picks) < min_u or len(picks) > max_u or total_cost > budget or armed_count < min_armed:
+        illegal_found = False
+        for picks in draft_candidates:
+            invalid_kinds = [k for k in picks if k not in roster]
+            total_cost = sum(int(costs.get(k, 999)) for k in picks)
+            armed_count = sum(1 for k in picks if k in units and _is_armed_unit(units[k]))
+            if invalid_kinds or len(picks) < min_u or len(picks) > max_u or total_cost > budget or armed_count < min_armed:
+                findings.append(
+                    DiagnosticFinding(
+                        code="DRAFT_ILLEGAL",
+                        severity="critical",
+                        message=(
+                            f"Draft {list(picks)} violates rules: size={len(picks)} (allowed {min_u}..{max_u}), "
+                            f"cost={total_cost}/{budget}, armed={armed_count} (min {min_armed}), invalid={invalid_kinds}."
+                        ),
+                        fix_hint="Replace `draft(h)` pick array with the optimizer's validated squad.",
+                    )
+                )
+                score -= 22.0
+                illegal_found = True
+                break
+        if has_unverifiable_draft and not illegal_found:
             findings.append(
                 DiagnosticFinding(
-                    code="DRAFT_ILLEGAL",
+                    code="DRAFT_UNVERIFIABLE",
                     severity="critical",
                     message=(
-                        f"Draft {list(picks)} violates rules: size={len(picks)} (allowed {min_u}..{max_u}), "
-                        f"cost={total_cost}/{budget}, armed={armed_count} (min {min_armed}), invalid={invalid_kinds}."
+                        "Exported `draft()` contains an unverifiable or empty return branch "
+                        "that could bypass static budget and `minArmed` checks."
                     ),
-                    fix_hint="Replace `draft(h)` pick array with the optimizer's validated squad.",
+                    fix_hint="Return explicit budget-validated squad arrays across every `draft(h)` branch.",
                 )
             )
             score -= 22.0
@@ -1191,7 +1379,7 @@ def diagnose_controller_and_replay(
         readiness_score=clamped,
         passed=passed,
         findings=tuple(findings),
-        detected_draft=picks,
+        detected_draft=draft_candidates[0] if draft_candidates else (),
         uses_dynamic_terrain_speed=uses_terrain_speed,
         has_objective_scoring=has_objectives,
         has_anti_air_priority=has_anti_air,

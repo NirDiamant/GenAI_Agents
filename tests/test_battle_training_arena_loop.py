@@ -368,6 +368,83 @@ class DiagnosticsAndOptimizationLoopTests(unittest.TestCase):
         self.assertTrue(legal_rep.passed)
         self.assertEqual(legal_rep.readiness_score, 100.0)
 
+    def test_multiline_and_conditional_draft_branches_are_fully_verified(self):
+        base_methods = """
+          hello(h) { this.rules = h.rules; const s = h.rules.terrainSpeed[0]; return s; },
+          tick(obs) {
+            const o = obs.objectives.map(x => x.weight);
+            const a = obs.enemies.filter(e => e.air && this.rules.units.mbt.weapons[0].antiAir);
+            return [{ id: 1, throttle: 1, o, a }];
+          }
+        """
+        multiline_legal_js = (
+            "globalThis.controller = {\n"
+            "  draft(h) {\n"
+            "    return [\n"
+            '      "scout",\n'
+            '      "scout",\n'
+            '      "mbt",\n'
+            '      "mbt",\n'
+            "    ];\n"
+            "  },\n"
+            f"  {base_methods}\n"
+            "};"
+        )
+        self.assertEqual(
+            arena.extract_draft_picks_from_js(multiline_legal_js),
+            ("scout", "scout", "mbt", "mbt"),
+        )
+        ml_tel = arena.simulate_replay_telemetry(multiline_legal_js, arena.SAMPLE_ARMOR_S3_RULES)
+        ml_rep = arena.diagnose_controller_and_replay(
+            multiline_legal_js, arena.SAMPLE_ARMOR_S3_RULES, ml_tel
+        )
+        self.assertTrue(ml_rep.passed)
+        self.assertEqual(ml_rep.readiness_score, 100.0)
+
+        divergent_var_js = (
+            'const legal = ["scout", "scout", "mbt", "mbt"];\n'
+            'const illegal = ["drone", "drone", "drone"];\n'
+            "globalThis.controller = {\n"
+            "  draft: (h) => (h.side === 0 ? legal : illegal),\n"
+            f"  {base_methods}\n"
+            "};"
+        )
+        div_tel = arena.simulate_replay_telemetry(divergent_var_js, arena.SAMPLE_ARMOR_S3_RULES)
+        div_rep = arena.diagnose_controller_and_replay(
+            divergent_var_js, arena.SAMPLE_ARMOR_S3_RULES, div_tel
+        )
+        self.assertFalse(div_rep.passed)
+        self.assertIn("DRAFT_ILLEGAL", {f.code for f in div_rep.findings})
+
+        unverifiable_branch_js = (
+            'const legal = ["scout", "scout", "mbt", "mbt"];\n'
+            "globalThis.controller = {\n"
+            "  draft: (h) => (h.side === 0 ? legal : dynamicDraft(h)),\n"
+            f"  {base_methods}\n"
+            "};"
+        )
+        unv_tel = arena.simulate_replay_telemetry(
+            unverifiable_branch_js, arena.SAMPLE_ARMOR_S3_RULES
+        )
+        unv_rep = arena.diagnose_controller_and_replay(
+            unverifiable_branch_js, arena.SAMPLE_ARMOR_S3_RULES, unv_tel
+        )
+        self.assertFalse(unv_rep.passed)
+        self.assertIn("DRAFT_UNVERIFIABLE", {f.code for f in unv_rep.findings})
+
+        both_legal_js = (
+            "globalThis.controller = {\n"
+            '  draft: (h) => (h.side === 0 ? ["scout", "scout", "mbt", "mbt"] : ["apc", "apc", "mbt"]),\n'
+            f"  {base_methods}\n"
+            "};"
+        )
+        bl_tel = arena.simulate_replay_telemetry(both_legal_js, arena.SAMPLE_ARMOR_S3_RULES)
+        bl_rep = arena.diagnose_controller_and_replay(
+            both_legal_js, arena.SAMPLE_ARMOR_S3_RULES, bl_tel
+        )
+        self.assertTrue(bl_rep.passed)
+        self.assertEqual(bl_rep.readiness_score, 100.0)
+
     def test_tie_score_does_not_replace_retained_best_controller(self):
         first_candidate = (
             "// MARKER_FIRST_BEST\n"
