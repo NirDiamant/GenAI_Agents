@@ -268,6 +268,7 @@ Chapter 27, from a while loop to a harness, is planned as a community notebook (
 | 62 | 🎓 **Educational** | [Plan Then Execute From Scratch](all_agents_tutorials/plan_then_execute_from_scratch.ipynb) | Pure Python + OpenAI | Planner, plan checks, assumption-triggered replans; injection test; step-by-step comparison with measured costs |
 | 63 | 🎓 **Educational** | [Reflection From Scratch](all_agents_tutorials/reflection_from_scratch.ipynb) | Pure Python + OpenAI | Self-review vs skeptical reviewer vs failing tests, evidence gate, fixes vs regressions, hidden tests |
 | 64 | 🎓 **Educational** | [Thinking Budgets From Scratch](all_agents_tutorials/thinking_budgets_from_scratch.ipynb) | Pure Python + OpenAI | Reasoning effort none-to-high vs checked retries, vote, picker and cascade on scored SQL |
+| 65 | 🔧 **Framework**  | [Ship and Run an App with Floo](all_agents_tutorials/floo_mcp_agent.ipynb)  | MCP              | Remote MCP server over Streamable HTTP, app hosting and deploys via Floo tools |
 
 Explore our extensive list of GenAI agent implementations, sorted by categories:
 
@@ -895,6 +896,18 @@ Explore our extensive list of GenAI agent implementations, sorted by categories:
 
     #### Implementation 🛠️
     Plain Python, sqlite3 and the OpenAI SDK with gpt-5.4-mini. It sweeps the effort levels and logs the reasoning tokens, cost and latency the API reports, runs best-of-5 search with three ways of picking a winner (vote, model picker, check), and replays a cascade from the logged calls. Deliberately misread versions of the answer key diagnose each wrong answer and expose what the check cannot see.
+
+65. **[Ship and Run an App with Floo: An Agent Using a Remote MCP Server](https://github.com/NirDiamant/GenAI_Agents/blob/main/all_agents_tutorials/floo_mcp_agent.ipynb)**
+
+    #### Overview 🔎
+    The MCP tutorial in this repo builds a local server over stdio. This one connects to a hosted remote MCP server instead: Floo, a platform that runs agents' web apps in production (hosting, Postgres, auth, scheduled jobs, storage), exposes 40 tools over Streamable HTTP at `https://api.getfloo.com/mcp`, authenticated with a `FLOO_KEY` bearer token.
+
+    #### Implementation 🛠️
+    The Python MCP SDK's Streamable HTTP client discovers Floo's tools with `list_tools()`, runs the read-only tools (`list_orgs`, `list_apps`, `list_deploys`, `get_logs`) to inspect an account, and shows `create_app` and `plan_deploy` behind an explicit opt-in flag, with a side-by-side comparison against the local stdio setup.
+
+    #### Additional Resources 📚
+    - **[Floo MCP Guide](https://getfloo.com/docs/guides/mcp)**
+    - **[Official MCP Documentation](https://modelcontextprotocol.io/introduction)**
 
 ### 🌟 Special Advanced Technique 🌟
 
