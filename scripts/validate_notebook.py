@@ -23,7 +23,7 @@ REQUIRED_SECTIONS = (
     "References",
 )
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
-IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]*)\)")
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -44,7 +44,7 @@ class ImageSourceParser(HTMLParser):
         if tag.lower() != "img":
             return
         source = dict(attrs).get("src")
-        if source:
+        if source is not None:
             self.sources.append(source)
 
 
@@ -117,7 +117,11 @@ def validate_notebook(path: Path) -> List[Finding]:
     html_parser.feed(markdown_text)
     image_targets = [*IMAGE_RE.findall(markdown_text), *html_parser.sources]
     for target in image_targets:
-        candidate = target.split(maxsplit=1)[0]
+        parts = target.split(maxsplit=1)
+        if not parts:
+            findings.append(Finding("NB005", "image target is empty"))
+            continue
+        candidate = parts[0]
         try:
             parsed = urlparse(candidate)
         except ValueError as exc:
