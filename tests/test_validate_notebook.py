@@ -209,6 +209,21 @@ class NotebookValidatorTests(unittest.TestCase):
         self.assertIn("NB005", result.stdout)
         self.assertIn(f"PASS {good}", result.stdout)
 
+    def test_blank_image_targets_report_findings_and_continue(self):
+        for image in ('![Architecture]()', '![Architecture]( )', '<img src=" ">', '<img src="">'):
+            with self.subTest(image=image), tempfile.TemporaryDirectory() as temp:
+                directory = Path(temp)
+                invalid = valid_notebook()
+                invalid["cells"][1]["source"].append(f"\n\n{image}")
+                bad = self.write_notebook(directory, invalid, "bad.ipynb")
+                good = self.write_notebook(directory, valid_notebook(), "good.ipynb")
+                result = self.run_validator(bad, good)
+
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("NB005", result.stdout)
+                self.assertIn(f"PASS {good}", result.stdout)
+
     def test_local_image_cannot_escape_repository_root(self):
         notebook = valid_notebook()
         with tempfile.NamedTemporaryFile(
